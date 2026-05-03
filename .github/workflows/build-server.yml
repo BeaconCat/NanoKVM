@@ -10,8 +10,10 @@ on:
 env:
   # Base release to patch on top of (official sipeed release)
   BASE_RELEASE_TAG: "2.4.0"
-  # Custom version string
+  # Version shown in WebUI (written to version file)
   CUSTOM_VERSION: "2.4.0.Beacon"
+  # Package filename version (must match nanokvm_X.Y.Z.tar.gz for WebUI validation)
+  PACKAGE_VERSION: "2.4.0"
 
 jobs:
   build-update-package:
@@ -93,20 +95,19 @@ jobs:
           echo "New version: $(cat $BASE_DIR/version)"
           echo "New server size: $(ls -lh $BASE_DIR/server/NanoKVM-Server | awk '{print $5}')"
 
-          # Rename directory to match new version
-          NEW_DIR="/tmp/package-work/nanokvm_${CUSTOM_VERSION}"
-          mv "$BASE_DIR" "$NEW_DIR"
+          # Keep directory name as nanokvm_X.Y.Z (WebUI filename validation: nanokvm_\d+.\d+.\d+.tar.gz)
+          # The version file inside already contains CUSTOM_VERSION for identification
 
-          # Re-package as tar.gz (same format WebUI expects)
+          # Re-package as tar.gz
           cd /tmp/package-work
-          tar -czf "/tmp/nanokvm_${CUSTOM_VERSION}.tar.gz" "nanokvm_${CUSTOM_VERSION}/"
+          tar -czf "/tmp/nanokvm_${PACKAGE_VERSION}.tar.gz" "$(basename $BASE_DIR)/"
 
           echo "Package ready:"
-          ls -lh "/tmp/nanokvm_${CUSTOM_VERSION}.tar.gz"
+          ls -lh "/tmp/nanokvm_${PACKAGE_VERSION}.tar.gz"
 
           # Generate sha256
           cd /tmp
-          sha256sum "nanokvm_${CUSTOM_VERSION}.tar.gz" > sha256.txt
+          sha256sum "nanokvm_${PACKAGE_VERSION}.tar.gz" > sha256.txt
           cat sha256.txt
 
       - name: Upload update package
@@ -114,7 +115,7 @@ jobs:
         with:
           name: nanokvm-update-package
           path: |
-            /tmp/nanokvm_${{ env.CUSTOM_VERSION }}.tar.gz
+            /tmp/nanokvm_${{ env.PACKAGE_VERSION }}.tar.gz
             /tmp/sha256.txt
           retention-days: 30
 
