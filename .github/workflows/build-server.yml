@@ -1,0 +1,124 @@
+name: Build Update Package
+
+on:
+  push:
+    branches: [main, dev, picoclaw-*]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  # Base release to patch on top of (official sipeed release)
+  BASE_RELEASE_TAG: "2.4.0"
+  # Custom version string
+  CUSTOM_VERSION: "2.4.0.Beacon"
+
+jobs:
+  build-update-package:
+    name: Build NanoKVM Update Package (riscv64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: server/go.sum
+
+      - name: Install RISC-V musl toolchain
+        run: |
+          wget -q -O /tmp/host-tools.tar.gz https://sophon-file.sophon.cn/sophon-prod-s3/drive/23/03/07/16/host-tools.tar.gz
+          sudo tar -C /usr/local -zxf /tmp/host-tools.tar.gz
+          rm -f /tmp/host-tools.tar.gz
+          echo "/usr/local/host-tools/gcc/riscv64-linux-musl-x86_64/bin" >> $GITHUB_PATH
+          riscv64-unknown-linux-musl-gcc --version
+
+      - name: Build server binary
+        working-directory: server
+        run: |
+          go mod tidy
+          CGO_ENABLED=1 GOOS=linux GOARCH=riscv64 \
+            CC=riscv64-unknown-linux-musl-gcc \
+            CGO_CFLAGS="-mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d" \
+            go build -o NanoKVM-Server .
+          file NanoKVM-Server
+          ls -lh NanoKVM-Server
+
+      - name: Download official base release
+        run: |
+          gh release download "$BASE_RELEASE_TAG" \
+            -R sipeed/NanoKVM \
+            -p "nanokvm_${BASE_RELEASE_TAG}.tar.gz" \
+            -D /tmp/base-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Patch update package
+        run: |
+          set -e
+
+          # Extract official release
+          mkdir -p /tmp/package-work
+          tar -xzf "/tmp/base-release/nanokvm_${BASE_RELEASE_TAG}.tar.gz" -C /tmp/package-work
+
+          # Find extracted directory (nanokvm_2.4.0/)
+          BASE_DIR=$(ls -d /tmp/package-work/nanokvm_* | head -1)
+          echo "Base dir: $BASE_DIR"
+
+          # Verify base package integrity
+          if [ ! -f "$BASE_DIR/version" ]; then
+            echo "ERROR: version file not found in base package"
+            exit 1
+          fi
+          if [ ! -f "$BASE_DIR/server/NanoKVM-Server" ]; then
+            echo "ERROR: NanoKVM-Server not found in base package"
+            exit 1
+          fi
+
+          echo "Base version: $(cat $BASE_DIR/version)"
+          echo "Base server size: $(ls -lh $BASE_DIR/server/NanoKVM-Server | awk '{print $5}')"
+
+          # Replace ONLY the server binary
+          cp server/NanoKVM-Server "$BASE_DIR/server/NanoKVM-Server"
+          chmod 755 "$BASE_DIR/server/NanoKVM-Server"
+
+          # Update version
+          echo -n "$CUSTOM_VERSION" > "$BASE_DIR/version"
+
+          echo "New version: $(cat $BASE_DIR/version)"
+          echo "New server size: $(ls -lh $BASE_DIR/server/NanoKVM-Server | awk '{print $5}')"
+
+          # Rename directory to match new version
+          NEW_DIR="/tmp/package-work/nanokvm_${CUSTOM_VERSION}"
+          mv "$BASE_DIR" "$NEW_DIR"
+
+          # Re-package as tar.gz (same format WebUI expects)
+          cd /tmp/package-work
+          tar -czf "/tmp/nanokvm_${CUSTOM_VERSION}.tar.gz" "nanokvm_${CUSTOM_VERSION}/"
+
+          echo "Package ready:"
+          ls -lh "/tmp/nanokvm_${CUSTOM_VERSION}.tar.gz"
+
+          # Generate sha256
+          cd /tmp
+          sha256sum "nanokvm_${CUSTOM_VERSION}.tar.gz" > sha256.txt
+          cat sha256.txt
+
+      - name: Upload update package
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanokvm-update-package
+          path: |
+            /tmp/nanokvm_${{ env.CUSTOM_VERSION }}.tar.gz
+            /tmp/sha256.txt
+          retention-days: 30
+
+      - name: Upload server binary (standalone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoKVM-Server-riscv64
+          path: server/NanoKVM-Server
+          retention-days: 30
