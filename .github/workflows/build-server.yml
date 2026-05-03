@@ -40,6 +40,9 @@ jobs:
       - name: Verify toolchain
         run: riscv64-unknown-linux-musl-gcc --version
 
+      - name: Install patchelf
+        run: sudo apt-get install -y patchelf
+
       - name: Build server binary
         working-directory: server
         run: |
@@ -48,6 +51,7 @@ jobs:
             CC=riscv64-unknown-linux-musl-gcc \
             CGO_CFLAGS="-mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d" \
             go build -o NanoKVM-Server .
+          patchelf --add-rpath '$ORIGIN/dl_lib' NanoKVM-Server
           file NanoKVM-Server
           ls -lh NanoKVM-Server
 
