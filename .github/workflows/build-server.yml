@@ -34,7 +34,9 @@ jobs:
           sudo tar -C /usr/local -zxf /tmp/host-tools.tar.gz
           rm -f /tmp/host-tools.tar.gz
           echo "/usr/local/host-tools/gcc/riscv64-linux-musl-x86_64/bin" >> $GITHUB_PATH
-          riscv64-unknown-linux-musl-gcc --version
+
+      - name: Verify toolchain
+        run: riscv64-unknown-linux-musl-gcc --version
 
       - name: Build server binary
         working-directory: server
