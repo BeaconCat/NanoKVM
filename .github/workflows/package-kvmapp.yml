@@ -1,23 +1,17 @@
-name: Package kvmapp (OTA latest.zip / version.tar.gz / latest.json)
+name: Package kvmapp (OTA)
 
-# Builds the kvmapp payload FROM SOURCE (Go server riscv64 + kvm_system via
-# MaixCDK + web) using the repo's own Docker builder, then packages it into the
-# OTA distribution format Sipeed's CDN serves:
-#   - latest.zip        firmware payload (extracts to  latest/ )
-#   - <version>.tar.gz  versioned archive of the same payload
-#   - latest.json       manifest { version, name, sha512, size, url } the
-#                       NanoKVM-Server update check reads
-#
-# Version comes from the pushed tag (v2.4.4 -> 2.4.4) or a manual input.
+# Builds the kvmapp payload from source (Go server + kvm_system + web) via the
+# repo's Docker builder and packages it as Sipeed's OTA format: latest.zip,
+# <version>.tar.gz, and latest.json (the manifest NanoKVM-Server's updater reads).
+# Version = the pushed v* tag, or a manual dispatch input.
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version string (e.g. 2.4.4). Defaults to the tag name."
+        description: "Version (e.g. 2.4.4); defaults to the tag name"
         required: false
 
 permissions:
@@ -29,93 +23,72 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine version
+      - name: Resolve version
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            V="${{ github.event.inputs.version }}"
-          else
-            V="${GITHUB_REF_NAME#v}"
-          fi
-          [ -n "$V" ] || { echo "no version (push a v* tag or pass input)"; exit 1; }
+          V="${{ github.event.inputs.version }}"
+          V="${V:-${GITHUB_REF_NAME#v}}"
+          [ -n "$V" ] || { echo "::error::no version — push a v* tag or pass an input"; exit 1; }
           echo "VERSION=$V" >> "$GITHUB_ENV"
-          echo "building kvmapp version: $V"
 
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
-          sudo docker image prune --all --force || true
-          df -h /
+          sudo docker image prune -af || true
 
-      - name: Build the NanoKVM Docker builder image
-        run: docker build -t nanokvm-builder -f docker/Dockerfile .
-
-      - name: Build server (riscv64) + kvm_system (MaixCDK)
+      - name: Build server + kvm_system (riscv64, in Docker builder)
         run: |
-          set -e
-          UID_=$(id -u); GID_=$(id -g)
-          run() { docker run -e UID="$UID_" -e GID="$GID_" \
-            -v "$PWD:/home/build/NanoKVM" --rm nanokvm-builder /bin/bash -c "$1"; }
-          # Go backend: CGO/BoringCrypto cross-build, then patchelf the dl_lib rpath
-          run 'cd /home/build/NanoKVM/server && go mod tidy && \
-            CGO_ENABLED=1 GOOS=linux GOARCH=riscv64 GOEXPERIMENT=boringcrypto \
-            CC=riscv64-unknown-linux-musl-gcc \
-            CGO_CFLAGS="-mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d" \
-            go build -o NanoKVM-Server -v && \
-            (command -v patchelf >/dev/null && patchelf --add-rpath "\$ORIGIN/dl_lib" NanoKVM-Server || echo "patchelf skipped")'
-          # kvm_system + dl_lib -> kvmapp (add_to_kvmapp copies dl_lib into kvmapp/server/)
-          run '. /home/build/MaixCDK/bin/activate && cd /home/build/NanoKVM/support/sg2002 && \
+          docker build -t nanokvm-builder -f docker/Dockerfile .
+          builder() { docker run -e UID=$(id -u) -e GID=$(id -g) \
+            -v "$PWD:/home/build/NanoKVM" --rm nanokvm-builder bash -c "$1"; }
+          builder 'cd server && go mod tidy &&
+            export CGO_ENABLED=1 GOOS=linux GOARCH=riscv64 GOEXPERIMENT=boringcrypto \
+              CC=riscv64-unknown-linux-musl-gcc \
+              CGO_CFLAGS="-mcpu=c906fdv -march=rv64imafdcv0p7xthead -mcmodel=medany -mabi=lp64d" &&
+            go build -o NanoKVM-Server -v &&
+            { command -v patchelf >/dev/null && patchelf --add-rpath "\$ORIGIN/dl_lib" NanoKVM-Server || true; }'
+          builder '. /home/build/MaixCDK/bin/activate && cd support/sg2002 &&
             ./build kvm_system && ./build kvm_system add_to_kvmapp'
 
-      - name: Build web frontend
-        run: |
-          corepack enable
-          cd web
-          pnpm install --no-frozen-lockfile
-          pnpm build
-          rm -rf ../kvmapp/server/web
-          mv dist ../kvmapp/server/web
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-      - name: Assemble kvmapp payload
+      - name: Build web
         run: |
-          set -e
-          mkdir -p kvmapp/server
+          npm install -g pnpm@9
+          pnpm -C web install --no-frozen-lockfile
+          pnpm -C web build
+          rm -rf kvmapp/server/web && mv web/dist kvmapp/server/web
+
+      - name: Assemble payload
+        run: |
           cp server/NanoKVM-Server kvmapp/server/NanoKVM-Server
-          echo "${VERSION}" > kvmapp/version
-          touch kvmapp/kvm_new_app   # OTA "new app package" marker
-          echo "=== kvmapp/ ==="; ls kvmapp
-          echo "=== kvmapp/server/ ==="; ls kvmapp/server | head
-          test -f kvmapp/server/NanoKVM-Server
-          test -f kvmapp/kvm_system/kvm_system
-          test -f kvmapp/server/web/index.html
-          test -d kvmapp/server/dl_lib
+          echo "$VERSION" > kvmapp/version
+          touch kvmapp/kvm_new_app
+          for f in server/NanoKVM-Server server/web/index.html server/dl_lib kvm_system/kvm_system; do
+            test -e "kvmapp/$f" || { echo "::error::missing kvmapp/$f"; exit 1; }
+          done
 
-      - name: Package latest.zip / version.tar.gz / latest.json
+      - name: Package
         run: |
-          set -e
-          sudo apt-get update -qq && sudo apt-get install -y zip >/dev/null
-          rm -rf out latest && mkdir -p out
-          cp -r kvmapp latest            # payload root must be  latest/  (OTA renames it to /kvmapp)
-          zip -qr "out/latest.zip" latest
-          tar -czf "out/${VERSION}.tar.gz" latest
-          SHA=$(sha512sum out/latest.zip | awk '{print $1}')
-          SIZE=$(stat -c%s out/latest.zip)
+          sudo apt-get install -y zip >/dev/null
+          cp -r kvmapp latest        # OTA extracts the payload from  latest/
+          mkdir out
+          zip -qr out/latest.zip latest
+          tar -czf "out/$VERSION.tar.gz" latest
+          sha=$(sha512sum out/latest.zip | cut -d' ' -f1)
+          size=$(stat -c%s out/latest.zip)
           printf '{"version":"%s","name":"latest.zip","sha512":"%s","size":%s,"url":""}\n' \
-            "$VERSION" "$SHA" "$SIZE" > out/latest.json
-          echo "=== out/ ==="; ls -lh out; echo "--- latest.json ---"; cat out/latest.json
+            "$VERSION" "$sha" "$size" > out/latest.json
+          cat out/latest.json
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: kvmapp-${{ env.VERSION }}
-          retention-days: 30
           path: out/*
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
+      - if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            out/latest.zip
-            out/${{ env.VERSION }}.tar.gz
-            out/latest.json
+          files: out/*
