@@ -59,7 +59,9 @@ jobs:
           npm install -g pnpm@9
           pnpm -C web install --no-frozen-lockfile
           pnpm -C web build
+          mkdir -p kvmapp/server
           rm -rf kvmapp/server/web && mv web/dist kvmapp/server/web
+          ls kvmapp/server   # dl_lib + web expected here
 
       - name: Assemble payload
         run: |
